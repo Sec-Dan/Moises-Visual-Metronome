@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moises Visual Metronome
 // @namespace    dansec.red
-// @version      1.1.1
+// @version      1.2.0
 // @match        https://studio.moises.ai/*
 // @match        https://studio1.moises.ai/*
 // @run-at       document-start
@@ -11,7 +11,9 @@
 (function() {
 'use strict';
 
-// ── IFRAME SIDE (studio1.moises.ai) ────────────────────────
+// ── LEGACY IFRAME SIDE (studio1.moises.ai) ─────────────────
+// The old player. Moises now plays audio in the top page (see ENGINE HOOK
+// below); this only matters if they still serve the old one somewhere.
 if (location.hostname === 'studio1.moises.ai') {
   const OrigAC = window.AudioContext || window.webkitAudioContext;
   let busy = false, prevUrl = null;
@@ -116,15 +118,93 @@ if (location.hostname === 'studio1.moises.ai') {
 // ── PARENT SIDE (studio.moises.ai) ─────────────────────────
 if (location.hostname !== 'studio.moises.ai') return;
 
-let beats=null, detBpm=null, manBpm=120, manMode=false;
+let beats=null, beatNums=null, sigTop=0, detBpm=null, manBpm=120, manMode=false;
 let bpb=4, shift=0, taps=[], fsMode=false;
 let lastBI=-1, beatTimer=null;
 // Playback state (updated on each tick)
-let posMs=0, wallMs=0, rate=1, playing=false;
+let posMs=0, wallMs=0, rate=1, playing=false, tickAt=0;
 
 // Bluetooth latency compensation
 let btOffset = 0, lastFlashWall = 0, calActive = false, calTaps = [];
 const CAL_NEEDED = 5;
+
+// ── ENGINE HOOK ────────────────────────────────────────────
+// The player's AudioWorklet ("overtone-session") runs in this page.
+//   worklet → page  {type:'status', position, time, isPlaying, ...}  ~60Hz
+//   page → worklet  {type:'state', json}  patches holding the beat map,
+//                   metronome offset and playback rate
+// Installed at document-start, before the app creates the node.
+let onTick = null, onGrid = null, lastGrid = null;   // handlers set by init()
+
+const hooked = new WeakSet();
+const origConnect = AudioNode.prototype.connect;
+AudioNode.prototype.connect = function(...args) {
+  if (this instanceof AudioWorkletNode && !hooked.has(this)) {
+    hooked.add(this);
+    try { hookEngine(this); } catch(e) { console.warn('[mvc] hook failed', e); }
+  }
+  return origConnect.apply(this, args);
+};
+
+function hookEngine(node) {
+  const ctx = node.context, port = node.port;
+  let map = null, top = 0, offset = 0, engRate = 1, gridKey = '', lastPos = -1;
+
+  const origPost = port.postMessage;
+  port.postMessage = function(msg, ...rest) {
+    if (msg?.type === 'state' && typeof msg.json === 'string') {
+      try { readState(JSON.parse(msg.json)); }
+      catch(e) { console.warn('[mvc] state not understood', e); }
+    }
+    return origPost.call(this, msg, ...rest);
+  };
+
+  // Patches are partial: only touch what each one carries.
+  function readState(st) {
+    if (st.rate > 0) engRate = st.rate;
+    if (Array.isArray(st.beats?.map)) {
+      map = st.beats.map;                       // [[seconds, beatInBar], ...]
+      top = st.beats.timeSignature?.[0] || 0;
+    }
+    if (Number.isFinite(st.metronome?.offset)) offset = st.metronome.offset;
+    if (!map) return;
+    const key = JSON.stringify([map, top, offset]);
+    if (key === gridKey) return;
+    gridKey = key;
+    lastGrid = {
+      beats: map.map(b => (b[0] + offset) * 1000),
+      nums:  map.map(b => b[1]),
+      top,
+    };
+    onGrid?.(lastGrid);
+  }
+
+  port.addEventListener('message', ev => {
+    const s = ev.data;
+    if (s?.type !== 'status' || !Number.isFinite(s.position)) return;
+    // The position holds still while a count-in plays: not running yet.
+    const waiting = s.countIn?.active && s.position === lastPos;
+    lastPos = s.position;
+    onTick?.({
+      posMs: s.position * 1000,
+      // Wall-clock moment this position is actually heard
+      wallMs: performance.now() + (s.time - heardTime(ctx)) * 1000,
+      on: !!s.isPlaying && !waiting,
+      rate: engRate,
+    });
+  });
+}
+
+// Context time now leaving the speakers (same calculation as the player's).
+function heardTime(ctx) {
+  const now = ctx.currentTime, out = ctx.outputLatency || 0;
+  const ts = ctx.getOutputTimestamp?.();
+  if (ts?.contextTime > 0 && ts.contextTime <= now) {
+    const since = Math.max(0, (performance.now() - ts.performanceTime) / 1000);
+    return Math.min(now - out, ts.contextTime + since);
+  }
+  return now - (ctx.baseLatency || 0) - out;
+}
 
 const S = document.createElement('style');
 S.textContent = `
@@ -153,7 +233,7 @@ S.textContent = `
   #mvc-bar.go, #mvc-fs.go { animation:mvc-out 520ms ease-out forwards; }
 
   #mvc-w {
-    position:fixed;bottom:28px;right:28px;
+    position:fixed;bottom:96px;right:28px;
     background:rgba(3,3,11,.96);border:1px solid rgba(0,255,200,.18);
     border-radius:12px;padding:13px 16px;z-index:2147483646;
     font-family:'JetBrains Mono',monospace;font-size:11px;color:#00ffc8;
@@ -204,7 +284,6 @@ S.textContent = `
     color:#ff3cac;animation:mvc-cal-pulse 700ms ease-in-out infinite;
   }
 `;
-document.head.appendChild(S);
 
 const barEl = document.createElement('div'); barEl.id='mvc-bar';
 const fsEl  = document.createElement('div'); fsEl.id='mvc-fs';
@@ -260,6 +339,7 @@ wEl.innerHTML = `
 `;
 
 function init() {
+  document.head.appendChild(S);
   document.body.appendChild(barEl);
   document.body.appendChild(fsEl);
   document.body.appendChild(wEl);
@@ -412,6 +492,12 @@ function init() {
       fsEl.classList.add(cls,'go');
     }
   }
+  // Position in the bar, 0 = beat 1. Uses the song's own beat numbers unless
+  // the bar size was changed by hand.
+  function barPos(idx) {
+    const n = bpb===sigTop ? beatNums?.[idx+shift] : null;
+    return n ? Math.min(n,bpb)-1 : (idx+shift)%bpb;
+  }
   function dotOn(idx, b1) {
     dtsEl.querySelectorAll('.md').forEach(d=>d.classList.remove('d1','dx'));
     const d=dtsEl.children[idx%bpb];
@@ -429,6 +515,14 @@ function init() {
     return posMs + (performance.now() - wallMs) * rate;
   }
 
+  // The player can be torn down (leaving the song) without reporting a pause.
+  function alive() {
+    if (playing && performance.now() - tickAt > 1000) {
+      playing = false; ledEl.classList.remove('on');
+    }
+    return playing;
+  }
+
   function scheduleNext() {
     clearTimeout(beatTimer);
     if (!playing) return;
@@ -441,9 +535,9 @@ function init() {
       if (idx >= beats.length) return;
       const delay = Math.max(0, (beats[idx] - np) / rate) + btOffset;
       beatTimer = setTimeout(() => {
-        if (!playing) return;
-        const b1 = (idx + shift) % bpb === 0;
-        doFlash(b1); dotOn(idx, b1); lastBI = idx;
+        if (!alive()) return;
+        const bp = barPos(idx), b1 = bp === 0;
+        doFlash(b1); dotOn(bp, b1); lastBI = idx;
         scheduleNext();
       }, delay);
     } else {
@@ -454,7 +548,7 @@ function init() {
       const nb   = Math.round(next / bInt);
       const delay = Math.max(0, (next - np) / rate) + btOffset;
       beatTimer = setTimeout(() => {
-        if (!playing) return;
+        if (!alive()) return;
         const b1 = (nb + shift) % bpb === 0;
         doFlash(b1); dotOn(nb % bpb, b1); lastBI = nb;
         scheduleNext();
@@ -478,40 +572,56 @@ function init() {
     if (playing) scheduleNext();
   }
 
-  window.addEventListener('message', e => {
-    if (e.origin !== 'https://studio1.moises.ai') return;
-    const d = e.data; if (!d) return;
+  onGrid = g => {
+    beats = g.beats.length ? g.beats : null;
+    beatNums = g.nums; sigTop = g.top;
+    detBpm = beats ? gridBpm(beats) : null;
+    manMode = false; shift = 0;
+    if (detBpm) manBpm = detBpm;
+    if (sigTop) { bpb = Math.min(16, sigTop); bpbEl.textContent = bpb; buildDots(); }
+    showBpm();
+    infEl.textContent = beats ? `${beats.length} beats` : 'no beats';
+    subEl.textContent = detBpm ? `${detBpm} bpm · +/− to override` : 'set bpm with +/− or TAP';
+    restart();
+  };
 
-    if (d.type==='mvc-status') { infEl.textContent=d.msg; return; }
-
-    if (d.type==='mvc-beats') {
-      beats=d.beats; detBpm=d.bpm; manMode=false;
-      if (detBpm) manBpm=detBpm;
-      showBpm();
-      infEl.textContent=`${beats.length} beats`;
-      subEl.textContent=detBpm?`${detBpm} bpm · +/− to override`:'beats loaded';
-      restart();
-      return;
-    }
-
-    if (d.type !== 'mvc-tick') return;
-
-    const wasPlaying = playing;
+  onTick = t => {
+    const wasPlaying = playing, oldRate = rate;
     const oldEst     = estPos();      // estimated pos BEFORE updating state
 
-    posMs=d.posMs; wallMs=performance.now(); rate=d.rate||1;
-    playing=d.on;
+    posMs=t.posMs; wallMs=t.wallMs; rate=t.rate; playing=t.on;
+    tickAt=performance.now();
     ledEl.classList.toggle('on', playing);
 
     if (!playing) { clearTimeout(beatTimer); return; }
 
-    const seeked = wasPlaying && Math.abs(d.posMs - oldEst) > 500;
-
-    if (!wasPlaying || seeked) {
+    const seeked = Math.abs(estPos() - oldEst) > 150;
+    if (!wasPlaying || seeked || rate !== oldRate) {
       restart();                      // start fresh or recover from seek
     }
     // else: let the running setTimeout fire naturally -- no jitter
+  };
+
+  if (lastGrid) onGrid(lastGrid);     // beats that arrived before the widget
+
+  // Legacy player: the same data, posted from the iframe
+  window.addEventListener('message', e => {
+    if (e.origin !== 'https://studio1.moises.ai') return;
+    const d = e.data; if (!d) return;
+    if (d.type==='mvc-status') infEl.textContent = d.msg;
+    if (d.type==='mvc-beats')  onGrid({ beats:d.beats, nums:null, top:0 });
+    if (d.type==='mvc-tick')
+      onTick({ posMs:d.posMs, wallMs:performance.now(), on:d.on, rate:d.rate||1 });
   });
+}
+
+// Typical tempo: the average over the middle half of the beat gaps, as beat
+// times are rounded too coarsely for a plain median to land on the right BPM.
+function gridBpm(b) {
+  const gaps = b.slice(1).map((t,i)=>t-b[i]).filter(g=>g>0).sort((x,y)=>x-y);
+  const mid  = gaps.slice(gaps.length>>2, Math.ceil(gaps.length*.75));
+  if (!mid.length) return null;
+  return Math.round(60000 * mid.length / mid.reduce((x,y)=>x+y));
 }
 
 if (document.readyState==='loading') document.addEventListener('DOMContentLoaded', init);

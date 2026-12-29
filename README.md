@@ -10,27 +10,27 @@ Built for drummers who practice with stem-separated tracks and want a peripheral
 
 ## How it works
 
-Moises Studio runs its audio engine inside a sandboxed iframe (`studio1.moises.ai`) using the [Superpowered](https://superpowered.com/) WebAssembly SDK. The script:
+Moises plays audio through an AudioWorklet (`overtone-session`) running in the `studio.moises.ai` page. The script:
 
-1. Hooks `AudioNode.prototype.connect` inside the iframe to intercept the `MultitrackWithFallback` AudioWorklet node
-2. Listens to the existing `getStatus` port messages that Moises already polls (~10Hz), extracting `positionMs` and playback state
-3. Fetches the pre-rendered `metronome.m4a` audio file and runs onset detection on the PCM data to extract exact beat timestamps
-4. Uses a **predictive scheduler** (`setTimeout` chained to the next beat timestamp) rather than reacting to position polls - eliminating timing jitter entirely
+1. Hooks `AudioNode.prototype.connect` at `document-start` to catch the worklet node as the player creates it
+2. Listens to the `status` messages the worklet already sends (~60Hz), which give the playback position and state
+3. Reads the beat map the app sends to the worklet - every beat's timestamp and its number in the bar
+4. Uses a **predictive scheduler** (`setTimeout` chained to the next beat timestamp) rather than reacting to position updates - so timing doesn't depend on when messages arrive
 5. Fires a flash animation on the bar at the bottom of the screen (and optionally a fullscreen overlay) at each beat
 
-Because beats are scheduled ahead of time based on the audio file's actual click positions, timing is consistent regardless of network or polling latency.
+Flashes are timed to when the audio leaves the speakers, using the output latency the browser reports.
 
 ---
 
 ## Features
 
-- **Synced to the actual metronome audio** - beat timestamps extracted directly from `metronome.m4a`, not calculated from BPM
-- **Zero jitter** - predictive scheduler fires within ~2ms of the audio click
+- **Synced to the player's own beat map** - the same beat timestamps Moises' metronome uses, not calculated from BPM
+- **Low jitter** - predictive scheduler, typically within a few ms of the beat
 - **Full-screen overlay mode** - covers the whole screen with a translucent flash, visible in peripheral vision
-- **Beat 1 differentiation** - bar/overlay pulses cyan on beat 1, pink/purple on beats 2-4
+- **Beat 1 differentiation** - bar/overlay pulses cyan on the song's real downbeats, pink/purple on the other beats
 - **Smooth falloff** - instant flash, 520ms ease-out decay
 - **Manual BPM override** - +/- buttons and tap tempo if you want to override the detected tempo
-- **Bar size control** - configurable beats per bar
+- **Bar size control** - set from the song's time signature, adjustable by hand
 - **SHIFT button** - nudges beat 1 alignment by one beat if the bar phase is off
 - **Draggable widget** - position it anywhere on screen
 - **Works on Android** - tested in Kiwi Browser with Tampermonkey
@@ -66,8 +66,8 @@ You need a Chromium-based Android browser that supports Chrome extensions. [Lemu
 ## Usage
 
 1. Open [studio.moises.ai](https://studio.moises.ai) and load a track
-2. The widget appears bottom-right - it will show **"analysing…"** while it fetches and processes the metronome audio
-3. Once analysis is complete the detected BPM is displayed and the visual click starts automatically when you hit play
+2. The widget appears bottom-right - it shows **"waiting…"** until the player has loaded the song's beats
+3. The BPM is then displayed and the visual click starts automatically when you hit play
 4. Hit **FULLSCREEN** to toggle the full-screen overlay - useful when the tablet is off to the side
 
 ### Widget controls
@@ -76,7 +76,7 @@ You need a Chromium-based Android browser that supports Chrome extensions. [Lemu
 |---|---|
 | **− / +** | Override BPM manually (first click seeds from detected value) |
 | **TAP** | Tap tempo to set BPM manually |
-| **Bar − / +** | Beats per bar (default 4) |
+| **Bar − / +** | Beats per bar (default: the song's time signature) |
 | **SHIFT** | Offset beat 1 by one position if bar alignment is wrong |
 | **FULLSCREEN** | Toggle full-screen flash overlay |
 
@@ -105,15 +105,15 @@ All visual values are in the CSS block at the top of the parent-side code. Usefu
 
 ### Why not hook BPM from the Moises UI?
 
-The BPM display in the Moises interface is a React state value that's difficult to reliably scrape across page updates. More importantly, Moises pre-renders the metronome audio at the exact tempo with any swing, feel, or tempo automation already baked in - so reading the audio directly is more accurate than any BPM number would be.
+The BPM display is a single number, and is difficult to scrape reliably across page updates. The beat map has the time of every beat, so tempo changes and drift are already in it, along with where each bar starts.
 
-### Why `studio1.moises.ai`?
+### What about `studio1.moises.ai`?
 
-Moises embeds its player in a cross-origin iframe at `studio1.moises.ai`. The audio engine, Superpowered WASM, and all AudioWorklet processing live in that frame. The script matches both origins and uses `postMessage` to bridge data from the iframe to the parent shell where the visual overlay lives.
+The old player ran in an iframe at `studio1.moises.ai` and needed onset detection on `metronome.m4a`. Moises has since replaced it. The old code path is still in the script in case that player is served anywhere.
 
 ### Why a predictive scheduler instead of reacting to position updates?
 
-Moises polls `getStatus` at roughly 10Hz (~100ms intervals). Reacting on each poll means the flash fires somewhere between 0-100ms after the actual beat, and that error varies in a pattern that sounds/looks like swing. Scheduling `setTimeout(delay)` for the exact moment of the next beat (calculated from the current estimated position and wall clock) fires within ~2ms regardless of poll rate.
+Reacting to each status message would mean the flash fires whenever the next message happens to arrive after the beat, and that error varies in a pattern that looks like swing. Scheduling `setTimeout(delay)` for the exact moment of the next beat (calculated from the current estimated position and wall clock) avoids that.
 
 ---
 
@@ -126,9 +126,9 @@ Moises polls `getStatus` at roughly 10Hz (~100ms intervals). Reacting on each po
 | Chromium-based Android browsers with extension support | Working |
 | Safari | Not supported (no Tampermonkey) |
 
-Any Android browser that supports Chrome extensions and runs a modern Chromium engine should work. Test with a small track first to confirm the analysis step completes on your device.
+Any Android browser that supports Chrome extensions and runs a modern Chromium engine should work. Test with a small track first to confirm the beats load on your device.
 
-Tested against Moises Studio as of June 2025. Moises could update their frontend at any time which may break the iframe hook - if it stops working, the most likely culprit is a changed AudioWorklet node name or iframe origin.
+Tested against Moises as of December 2026 (desktop Chrome). Moises could update their frontend at any time which may break the hook - if it stops working, the most likely culprit is a change to the worklet's `status` or `state` messages.
 
 ---
 
