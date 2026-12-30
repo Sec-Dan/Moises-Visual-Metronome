@@ -79,6 +79,9 @@ You need a Chromium-based Android browser that supports Chrome extensions. [Lemu
 | **Bar − / +** | Beats per bar (default: the song's time signature) |
 | **SHIFT** | Offset beat 1 by one position if bar alignment is wrong |
 | **FULLSCREEN** | Toggle full-screen flash overlay |
+| **BT OFFSET** | Delay the flashes to match Bluetooth headphones. Play a song and tap **TAP TO CALIBRATE** along with the beat you hear (6 steady taps), or use − / +. Saved in the browser for every song |
+
+Calibrate on a slow or mid-tempo song: on a fast one, a long delay can be mistaken for the next beat.
 
 ---
 

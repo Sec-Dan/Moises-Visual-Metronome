@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moises Visual Metronome
 // @namespace    dansec.red
-// @version      1.2.0
+// @version      1.3.0
 // @match        https://studio.moises.ai/*
 // @match        https://studio1.moises.ai/*
 // @run-at       document-start
@@ -125,8 +125,21 @@ let lastBI=-1, beatTimer=null;
 let posMs=0, wallMs=0, rate=1, playing=false, tickAt=0;
 
 // Bluetooth latency compensation
-let btOffset = 0, lastFlashWall = 0, calActive = false, calTaps = [];
-const CAL_NEEDED = 5;
+// Saved in the browser, as Moises reloads the page for every song.
+const BT_KEY = 'mvc-bt-offset';
+let btOffset = loadBt(), calTaps = [], calLast = 0, calDone = false;
+const CAL_MIN = 6, CAL_MAX = 14;   // taps: done at MIN if steady, give up at MAX
+const CAL_SPREAD = 40;             // ms, how uneven "steady" tapping may be
+
+function loadBt() {
+  try {
+    const v = parseInt(localStorage.getItem(BT_KEY), 10);
+    return Number.isFinite(v) ? Math.max(-500, Math.min(1000, v)) : 0;
+  } catch(e) { return 0; }
+}
+function saveBt() {
+  try { localStorage.setItem(BT_KEY, btOffset); } catch(e) {}
+}
 
 // ── ENGINE HOOK ────────────────────────────────────────────
 // The player's AudioWorklet ("overtone-session") runs in this page.
@@ -244,6 +257,7 @@ S.textContent = `
     background:rgba(0,255,200,.06);border:1px solid rgba(0,255,200,.18);
     color:#00ffc8;cursor:pointer;border-radius:5px;
     font-family:inherit;transition:background .1s;
+    touch-action:manipulation;
   }
   #mvc-w button:hover  { background:rgba(0,255,200,.18); }
   #mvc-w button:active { background:rgba(0,255,200,.28); }
@@ -333,7 +347,7 @@ wEl.innerHTML = `
     <div class="mr" style="margin-bottom:3px">
       <button id="mvc-bt-cal" style="flex:1;height:30px;font-size:9px;letter-spacing:.8px">TAP TO CALIBRATE</button>
     </div>
-    <div id="mvc-bt-hint">tap when you hear each beat</div>
+    <div id="mvc-bt-hint">tap along with the beat you hear</div>
   </div>
   <div id="mvc-sub">load a track to sync</div>
 `;
@@ -413,58 +427,93 @@ function init() {
     btBadge.textContent = `${sign}${btOffset}ms`;
     btBadge.classList.toggle('on', btOffset !== 0);
   };
+  const setBt = ms => {
+    btOffset = Math.max(-500, Math.min(1000, Math.round(ms)));
+    saveBt(); showBt(); restart();
+  };
+  showBt();
 
   btToggle.onclick = () => {
     btPanel.classList.toggle('open');
     btToggle.classList.toggle('lit', btPanel.classList.contains('open'));
   };
-  document.getElementById('mvc-bt-dn').onclick = () => {
-    btOffset = Math.max(-500, btOffset - 5); showBt(); restart();
-  };
-  document.getElementById('mvc-bt-up').onclick = () => {
-    btOffset = Math.min(1000, btOffset + 5); showBt(); restart();
-  };
+  document.getElementById('mvc-bt-dn').onclick = () => setBt(btOffset - 5);
+  document.getElementById('mvc-bt-up').onclick = () => setBt(btOffset + 5);
   document.getElementById('mvc-bt-rst').onclick = () => {
-    btOffset=0; calActive=false; calTaps=[];
+    calEnd('tap along with the beat you hear'); calDone = false; setBt(0);
+  };
+
+  // Calibration: tap along with the beat as heard. Each tap is compared with
+  // the song's beat times, so every tap counts, early or late.
+  function calEnd(msg) {
+    calTaps = [];
     btCalBt.classList.remove('cal-active');
-    btCalBt.disabled = false; btCalBt.style.opacity = '';
-    btCalBt.textContent='TAP TO CALIBRATE';
-    btHint.textContent='tap when you hear each beat';
-    showBt(); restart();
-  };
-  btCalBt.onclick = () => {
-    if (!calActive) {
-      calActive=true; calTaps=[];
-      btCalBt.classList.add('cal-active');
-      btCalBt.textContent='LISTENING… TAP NOW';
-      btHint.textContent=`tap 0 / ${CAL_NEEDED}`;
-    } else {
-      if (lastFlashWall <= 0) return;
-      const delta = performance.now() - lastFlashWall;
-      if (delta >= 20 && delta <= 800) {
-        calTaps.push(delta);
-        btHint.textContent=`tap ${calTaps.length} / ${CAL_NEEDED}`;
-        // Grey out for 1s so a lagged reaction can't accidentally fire an extra tap
-        btCalBt.disabled = true;
-        btCalBt.style.opacity = '0.35';
-        setTimeout(() => {
-          if (calActive) { btCalBt.disabled = false; btCalBt.style.opacity = ''; }
-        }, 1000);
-      }
-      if (calTaps.length >= CAL_NEEDED) {
-        const sorted  = [...calTaps].sort((a,b)=>a-b);
-        const trimmed = sorted.slice(1,-1);
-        const avg     = Math.round(trimmed.reduce((a,b)=>a+b) / trimmed.length);
-        btOffset = Math.max(-500, Math.min(1000, btOffset + avg));
-        calActive=false; calTaps=[];
-        btCalBt.classList.remove('cal-active');
-        btCalBt.textContent='TAP TO CALIBRATE';
-        const sign = btOffset>=0?'+':'';
-        btHint.textContent=`set to ${sign}${btOffset}ms`;
-        showBt(); restart();
-      }
+    btCalBt.textContent = 'TAP TO CALIBRATE';
+    btHint.textContent = msg;
+  }
+
+  // Where a tap falls between two beats: phase 0-1, and the beat gap in ms
+  function tapPhase(wall) {
+    const pos = posMs + (wall - wallMs) * rate;
+    let start = 0, gap = 60000 / manBpm;
+    if (!manMode && beats?.length > 1) {
+      let i = beats.findIndex(b => b > pos);
+      i = i < 0 ? beats.length-2 : Math.max(0, i-1);
+      i = Math.min(i, beats.length-2);
+      start = beats[i]; gap = beats[i+1] - beats[i];
     }
-  };
+    const ph = (pos - start) / gap;
+    return { ph: ph - Math.floor(ph), gap: gap / rate };
+  }
+
+  // Average delay of the taps. Phases wrap round, so average them as angles;
+  // then drop the taps furthest out and average again.
+  function calResult() {
+    const gap = calTaps.map(t=>t.gap).sort((x,y)=>x-y)[calTaps.length>>1];
+    const mean = l => Math.atan2(
+      l.reduce((n,t)=>n+Math.sin(t.ph*2*Math.PI),0),
+      l.reduce((n,t)=>n+Math.cos(t.ph*2*Math.PI),0)) / (2*Math.PI);
+    const off = (t,m) => { const d = t.ph - m; return (d - Math.round(d)) * gap; };
+    const m0   = mean(calTaps);
+    const kept = [...calTaps].sort((x,y)=>Math.abs(off(x,m0))-Math.abs(off(y,m0)))
+                             .slice(0, Math.ceil(calTaps.length*.75));
+    const m = mean(kept);
+    const spread = Math.sqrt(kept.reduce((n,t)=>n+off(t,m)**2,0) / kept.length);
+    // A tap can't tell which beat it was for. Sound arrives late, not early,
+    // so read it as a delay, allowing 60ms for tapping ahead of the beat.
+    let ms = m * gap;
+    while (ms < -60) ms += gap;
+    while (ms >= gap-60) ms -= gap;
+    return { ms, spread };
+  }
+
+  // pointerdown, not click: touch screens fire click late and drop some taps
+  btCalBt.addEventListener('pointerdown', e => {
+    const now = e.timeStamp, since = now - calLast;
+    if (since < 120) return;                        // finger bounce
+    calLast = now;
+    if (calDone && since < 1500) return;            // still tapping after it finished
+    calDone = false;
+    if (!playing) { calEnd('press play first'); return; }
+    if (since > 3000) calTaps = [];                 // stopped part way: start over
+
+    calTaps.push(tapPhase(now));
+    btCalBt.classList.add('cal-active');
+    btCalBt.textContent = 'KEEP TAPPING…';
+    btHint.textContent = `tap ${calTaps.length} / ${CAL_MIN}`;
+    if (calTaps.length < CAL_MIN) return;
+
+    const { ms, spread } = calResult();
+    if (spread <= CAL_SPREAD) {
+      calDone = true; setBt(ms);
+      calEnd(`set to ${btOffset>=0?'+':''}${btOffset}ms · saved`);
+    } else if (calTaps.length >= CAL_MAX) {
+      calDone = true;
+      calEnd('taps too uneven, try again');
+    } else {
+      btHint.textContent = 'nearly there, keep tapping';
+    }
+  });
 
   // Drag
   let drag=false, ox=0, oy=0;
@@ -483,7 +532,6 @@ function init() {
   // Flash
   const dotT={};
   function doFlash(b1) {
-    lastFlashWall = performance.now();   // record for BT calibration
     const cls = b1?'c1':'cx';
     barEl.classList.remove('c1','cx','go'); void barEl.offsetWidth;
     barEl.classList.add(cls,'go');
@@ -515,6 +563,11 @@ function init() {
     return posMs + (performance.now() - wallMs) * rate;
   }
 
+  // Position being heard now, Bluetooth delay included
+  function heardPos() {
+    return estPos() - btOffset * rate;
+  }
+
   // The player can be torn down (leaving the song) without reporting a pause.
   function alive() {
     if (playing && performance.now() - tickAt > 1000) {
@@ -528,12 +581,12 @@ function init() {
     if (!playing) return;
     if (!beats && !manMode) return;
 
-    const np = estPos();
+    const np = heardPos();
 
     if (!manMode && beats?.length) {
       const idx = lastBI + 1;
       if (idx >= beats.length) return;
-      const delay = Math.max(0, (beats[idx] - np) / rate) + btOffset;
+      const delay = Math.max(0, (beats[idx] - np) / rate);
       beatTimer = setTimeout(() => {
         if (!alive()) return;
         const bp = barPos(idx), b1 = bp === 0;
@@ -544,9 +597,9 @@ function init() {
       // Manual / fallback BPM mode
       const bpm  = detBpm && !manMode ? detBpm : manBpm;
       const bInt = 60000 / bpm;
-      const next = (Math.floor(np / bInt) + 1) * bInt;
+      const next = (Math.floor((np + 5) / bInt) + 1) * bInt;  // +5: timers can fire early
       const nb   = Math.round(next / bInt);
-      const delay = Math.max(0, (next - np) / rate) + btOffset;
+      const delay = Math.max(0, (next - np) / rate);
       beatTimer = setTimeout(() => {
         if (!alive()) return;
         const b1 = (nb + shift) % bpb === 0;
@@ -558,7 +611,7 @@ function init() {
 
   function restart() {
     clearTimeout(beatTimer);
-    const np = estPos();
+    const np = heardPos();
     if (beats?.length) {
       let lo=-1;
       for (let i=beats.length-1; i>=0; i--) {
